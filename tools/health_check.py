@@ -57,7 +57,7 @@ SIGNATURES = (
     ("hook was reinstalled after a loss", r"Hook reinstalled"),
     ("hook unavailable on this PC", r"keyboard hook cannot run"),
     ("keys dropped to keep the keyboard responsive", r"Skipped a key"),
-    ("config file trouble", r"Config (was unreadable|reload skipped)"),
+    ("config file trouble", r"Config was unreadable"),
     ("binding auto-armed Keyware", r"Keyware was OFF"),
 )
 
@@ -87,12 +87,15 @@ def is_windows() -> bool:
 
 
 def _powershell(command: str, timeout: int = 20) -> str:
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    completed = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
-        capture_output=True, text=True, timeout=timeout, creationflags=flags, shell=False,
-    )
-    return completed.stdout or ""
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, text=True, timeout=timeout, creationflags=flags, shell=False,
+        )
+        return completed.stdout or ""
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return ""
 
 
 def _json_rows(text: str) -> list[dict]:
@@ -108,10 +111,32 @@ def _json_rows(text: str) -> list[dict]:
     return [row for row in payload if isinstance(row, dict)]
 
 
+def _looks_like_keyware_app(name: str, command: str) -> bool:
+    """True for the real app, not tools or arbitrary paths that contain 'keyware'."""
+    name_l = name.lower()
+    cmd_l = command.lower()
+    if name_l == "keyware.exe":
+        return True
+    # Packaged / portable launchers and the source entry points.
+    markers = (
+        "keyware.exe",
+        "keyware.pyw",
+        "\\main.py",
+        "/main.py",
+        " main.py",
+    )
+    if any(marker in cmd_l for marker in markers):
+        # Exclude this diagnostic and other tools under tools\\.
+        if "health_check" in cmd_l or "\\tools\\" in cmd_l or "/tools/" in cmd_l:
+            return False
+        return True
+    return False
+
+
 # --- 1. processes and windows -------------------------------------------------
 
 def keyware_processes() -> list[dict]:
-    """(pid, name, commandline) for Keyware.exe, pythonw.exe and python.exe."""
+    """(pid, name, commandline) for Keyware.exe and python processes running the app."""
     if not is_windows():
         print("  (skipped: not Windows)")
         return []
@@ -120,12 +145,19 @@ def keyware_processes() -> list[dict]:
         "Where-Object { $_.Name -in 'Keyware.exe','pythonw.exe','python.exe' } | "
         "Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"
     ))
+    me = os.getpid()
     found = []
     for row in rows:
         command = str(row.get("CommandLine") or "")
         name = str(row.get("Name") or "")
-        if name.lower() == "keyware.exe" or "keyware" in command.lower():
-            found.append({"pid": int(row.get("ProcessId") or 0), "name": name, "cmd": command})
+        try:
+            pid = int(row.get("ProcessId") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        if pid == me or pid <= 0:
+            continue
+        if _looks_like_keyware_app(name, command):
+            found.append({"pid": pid, "name": name, "cmd": command})
     return found
 
 
@@ -134,8 +166,9 @@ def keyware_window_pids() -> dict[int, list[str]]:
     if not is_windows():
         return {}
     user32 = ctypes.WinDLL("user32", use_last_error=True)
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
     EnumWindows = user32.EnumWindows
-    EnumWindows.argtypes = (ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p), ctypes.c_void_p)
+    EnumWindows.argtypes = (WNDENUMPROC, ctypes.c_void_p)
     GetWindowTextW = user32.GetWindowTextW
     GetWindowTextW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int)
     GetWindowTextW.restype = ctypes.c_int
@@ -157,23 +190,36 @@ def keyware_window_pids() -> dict[int, list[str]]:
         found.setdefault(int(pid.value), []).append(state)
         return True
 
-    EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(visit), None)
+    # Keep a strong reference so the callback is not GC'd during EnumWindows.
+    callback = WNDENUMPROC(visit)
+    EnumWindows(callback, None)
     return found
 
 
 def mutex_held() -> str:
-    """\"held\" / \"free\" / \"unknown\" for Local\\Keyware.single."""
+    """\"held\" / \"free\" / \"unknown\" for Local\\Keyware.single.
+
+    Uses OpenMutexW so a free mutex is never created. Creating would race with a
+    simultaneous Keyware launch and make the new instance exit as a duplicate.
+    """
     if not is_windows():
         return "unknown"
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateMutexW.restype = ctypes.c_void_p
-        handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-        if not handle:
-            return "unknown"
-        held = ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
-        kernel32.CloseHandle(handle)
-        return "held" if held else "free"
+        # SYNCHRONIZE = 0x00100000 — enough to open and close, no ownership change.
+        SYNCHRONIZE = 0x00100000
+        kernel32.OpenMutexW.argtypes = (ctypes.c_uint32, ctypes.c_bool, ctypes.c_wchar_p)
+        kernel32.OpenMutexW.restype = ctypes.c_void_p
+        kernel32.SetLastError(0)
+        handle = kernel32.OpenMutexW(SYNCHRONIZE, False, MUTEX_NAME)
+        if handle:
+            kernel32.CloseHandle(handle)
+            return "held"
+        # ERROR_FILE_NOT_FOUND (2) = no mutex. Anything else = unknown.
+        err = ctypes.get_last_error()
+        if err in (2, 0):
+            return "free"
+        return "unknown"
     except Exception:
         return "unknown"
 
@@ -225,12 +271,17 @@ def _expand(text: str) -> Path:
     return Path(os.path.expandvars(str(text)))
 
 
+def _ps_single_quoted(path: Path) -> str:
+    """PowerShell single-quoted string; double any embedded single quotes."""
+    return "'" + str(path).replace("'", "''") + "'"
+
+
 def check_shortcuts() -> None:
     section("2. Shortcuts and Start-with-Windows target")
     if not is_windows():
         print("  (skipped: not Windows)")
         return
-    targets_seen = set()
+    targets_seen: set[str] = set()
     for raw in SHORTCUTS:
         link = _expand(raw)
         if not link.exists():
@@ -238,14 +289,15 @@ def check_shortcuts() -> None:
         target = ""
         try:
             target = _powershell(
-                f"(New-Object -ComObject WScript.Shell).CreateShortcut('{link}').TargetPath"
+                f"(New-Object -ComObject WScript.Shell).CreateShortcut({_ps_single_quoted(link)}).TargetPath"
             ).strip()
         except Exception:
             target = ""
         ok = bool(target) and _expand(target).exists()
         print(f"  {link}")
         print(f"      -> {target or '<unreadable>'}  {'OK' if ok else 'MISSING'}")
-        targets_seen.add(target)
+        if target:
+            targets_seen.add(target)
         if not ok:
             note("HIGH", f"Shortcut {link} points at '{target or '?'}' which does not exist. Clicking it can do nothing or start nothing. Rebuild it: python tools\\make_shortcuts.py <path\\to\\Keyware.exe>")
         elif len(targets_seen) > 1:
@@ -278,10 +330,28 @@ def _run_key_value() -> str | None:
 # --- 3. logs -------------------------------------------------------------------
 
 def tail(path: Path, lines: int) -> list[str]:
+    """Last N lines without requiring the whole file in memory for huge logs."""
     try:
-        content = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        size = path.stat().st_size
     except OSError:
         return []
+    if size <= 0:
+        return []
+    # Read at most the last ~512 KiB; enough for several thousand typical log lines.
+    read_from = max(0, size - 512 * 1024)
+    try:
+        with path.open("rb") as handle:
+            handle.seek(read_from)
+            data = handle.read()
+    except OSError:
+        return []
+    text = data.decode("utf-8", errors="replace")
+    if read_from > 0:
+        # Drop the partial first line after a mid-file seek.
+        nl = text.find("\n")
+        if nl != -1:
+            text = text[nl + 1 :]
+    content = text.splitlines()
     return content[-lines:]
 
 
@@ -379,13 +449,21 @@ def check_packages() -> None:
 # --- 6. verdict -------------------------------------------------------------------
 
 def packaged() -> bool:
+    """Whether *this* process has an MSIX package identity (not Keyware's)."""
     if not is_windows():
         return False
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # GetCurrentPackageFullName(uint32* length, char16* buffer)
+        kernel32.GetCurrentPackageFullName.argtypes = (
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_void_p,
+        )
+        kernel32.GetCurrentPackageFullName.restype = ctypes.c_int32
         length = ctypes.c_uint32(0)
-        # ERROR_INSUFFICIENT_BUFFER (122) or success (0) mean a package name exists.
-        return int(kernel32.GetCurrentPackageFullName(ctypes.byref(length), None)) in (122, 0)
+        # ERROR_INSUFFICIENT_BUFFER (122) means a package name exists.
+        result = int(kernel32.GetCurrentPackageFullName(ctypes.byref(length), None))
+        return result == 122
     except Exception:
         return False
 
@@ -402,8 +480,9 @@ def verdict() -> None:
 
 
 def main() -> int:
+    findings.clear()
     print(f"Keyware health check  {time.strftime('%Y-%m-%d %H:%M:%S')}  "
-          f"({'MSIX package' if packaged() else 'portable/source'})")
+          f"(checker: {'MSIX package' if packaged() else 'portable/source'})")
     check_processes()
     check_shortcuts()
     check_logs()
@@ -418,7 +497,7 @@ def main() -> int:
             "Keyware health check report (generated by tools/health_check.py)",
             f"Generated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
             f"Platform: {'Windows' if is_windows() else sys.platform}  "
-            f"({'MSIX package' if packaged() else 'portable/source'})",
+            f"(checker: {'MSIX package' if packaged() else 'portable/source'})",
             "",
         ]
         if findings:
