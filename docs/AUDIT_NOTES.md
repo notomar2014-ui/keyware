@@ -2,7 +2,7 @@
 
 **Not on main.** Branches:
 - `tools/health-check` — health diagnostic tool
-- `fix/panic-align-stop` — this audit + panic patch
+- `fix/panic-align-stop` — this audit + patches
 
 ## Landed
 
@@ -10,56 +10,54 @@
 - Full `tools/health_check.py` + `health_check.bat`
 - OpenMutexW probe (does not create mutex)
 - Self-PID exclusion, strong EnumWindows callback ref
-- Log signatures matched to real `engine/service.py` / `config_store.py` strings
+- Log signatures matched to real service/config_store strings
 - Smoke-tested off Windows
 
-### fix/panic-align-stop
-- `docs/AUDIT_NOTES.md` (this file)
-- `patches/panic_align.patch` — apply against `engine/service.py` on main
+### fix/panic-align-stop patches
+| Patch | What |
+|-------|------|
+| `patches/panic_align.patch` | Align `_on_panic` with `_stop_hook` (release → stop → persist) |
+| `patches/session_reinstall_release.patch` | `apply_session` reinstall: release replayed + reset Copilot before stop |
 
-## Finding: panic stop path
+Apply from repo root on a branch from main:
 
-`detector.panic()` already emits `inject_up` **before** the `panic` effect; `_dispatch` processes ups first. Tests rely on that.
+```
+git apply patches/panic_align.patch
+git apply patches/session_reinstall_release.patch
+```
 
-`_on_panic` was thinner than `_stop_hook` / `_suspend_for_session`:
-- no `_copilot.reset()`
-- no clear of `paused` / `_suspended`
-- `set_enabled(False)` only in deferred persist, return value discarded
+## Findings fixed (in patches)
 
-**Fix:** see `patches/panic_align.patch` — aligns order with other stop paths (release → stop → persist off hook thread).
+1. **Panic stop path** thinner than other stops — no copilot reset, no paused/suspended clear, set_enabled only in deferred persist.
+2. **Session reinstall** when hook still `running` stopped without `release_replayed` (unlock normally goes via suspend; resume-with-running was the edge).
 
 ## Checked healthy
 
 | Area | Assessment |
 |------|------------|
-| Hook thread | Classify only; 20 ms lock timeout → fail-open |
-| GuardedInjector | Never press/release modifiers user still holds |
-| PhysicalKeys | Physical hook events only; OS reconcile drops stale downs |
-| SilentHookDetector | Miss window + cooldown; reinstall on watchdog thread |
+| Hook thread | Classify only; 20 ms lock → fail-open |
+| GuardedInjector | Blocks press/release of physical modifiers |
+| PhysicalKeys | Hook-only tracking; OS reconcile drops stale downs |
+| SilentHookDetector | Miss window + cooldown |
 | decide_hook | Pure; 3 failures → pause/off |
-| Session lock/UAC | `_suspend_for_session` releases replayed then stops |
-| Elevated FG window | `note_integrity` releases replayed; passthrough observe |
-| Integrity probe | OpenProcess ACCESS_DENIED only; fail-open on errors |
-| Copilot fold | Pure state machine; stale tick 30s; service resets on stop/suspend |
-| Config reload | `_adopt_config` under lock; start/stop hook as needed |
-| Recording temp hook | Stops only if status != on |
+| Session lock/UAC | suspend releases then stops |
+| Elevated FG | note_integrity releases; passthrough observe |
+| Integrity | ACCESS_DENIED only; fail-open |
+| Copilot fold | Pure SM; 30s stale tick; reset on stop/suspend |
+| Config reload | under lock; start/stop as needed |
+| Workers | None sentinels + `_stop` Event; tick spin guard |
+| Shutdown | release, stop hook, None to action/launch/replay queues |
+| AutoClicker | 5 ms slices; always releases button on stop; one job at a time |
 
-## Minor edge (not patched)
+## Still optional / low priority
 
-`apply_session` reinstall path: when `action == reinstall` and `running` is still True, it `hook.stop()` then `_try_start_hook` without an explicit `release_replayed`. Normal unlock path goes through `_suspend_for_session` first (which does release). Low practical risk.
+- Land patches as real `engine/service.py` commits on this branch (file is ~83 KB; patches are the portable form)
+- PR into main when you want
 
-## How to validate on Windows
+## Validate on Windows
 
 ```
 tools\\health_check.bat
 ```
 
 Paste `%APPDATA%\\Keyware\\health_report.txt` + keyware.log tail after a bad Start-menu click.
-
-Apply panic patch (from repo root on a branch from main):
-
-```
-git apply patches/panic_align.patch
-```
-
-(Or hand-edit `_on_panic` using the snippet in the first version of this doc.)
