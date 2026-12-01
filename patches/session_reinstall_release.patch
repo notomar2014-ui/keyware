@@ -1,0 +1,13 @@
+--- a/engine/service.py
++++ b/engine/service.py
+@@ -1,4 +1,10 @@
+         if running:
++            # Same contract as suspend / silent-loss reinstall: never leave
++            # injected modifiers down across a stop.
++            with self._lock:
++                effects = self._detector.release_replayed()
++                self._copilot.reset()
++            self._dispatch(effects, from_hook=False)
+             try:
+                 self.hook.stop()
+             except Exception:
