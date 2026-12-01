@@ -1,0 +1,32 @@
+--- a/engine/service.py
++++ b/engine/service.py
+@@ -1,7 +1,19 @@
+     def _on_panic(self, from_hook: bool) -> None:
++        """Drop the hook and release anything we injected so modifiers cannot stick.
++
++        Order matches ``_stop_hook`` / ``_suspend_for_session``: release replayed
++        keys first, then stop the hook. Persist is deferred off the hook thread.
++        """
+         self.clicker.stop_all("panic")
+         self._cancel_executors()
+         self._drain_actions()
++        self.paused = False
++        self._suspended = False
++        with self._lock:
++            self.config.enabled = False
++            effects = self._detector.set_enabled(False)
++            self._copilot.reset()
++        self._dispatch(effects, from_hook=False)
+         try:
+             self.hook.stop()
+         except Exception:
+@@ -9,9 +21,6 @@
+         self.hook_status = "off"
+ 
+         def persist() -> None:
+-            with self._lock:
+-                self.config.enabled = False
+-                self._detector.set_enabled(False)
+             try:
+                 self.store.save(self.config)
+             except Exception as exc:
