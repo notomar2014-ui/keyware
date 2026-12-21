@@ -1,0 +1,7 @@
+Keyware is a full-trust Win32 desktop app (PyInstaller) and needs
+runFullTrust to install global low-level keyboard/mouse hooks,
+send input (SendInput), read the foreground process name for
+per-app profiles, show a tray icon, and register its startup task.
+It does not request administrator rights. Macros/scripts are
+bounded and shell-free: no command execution, no script files.
+internetClient is used only for the optional update check.
