@@ -1,0 +1,54 @@
+name: Keyware 2 Microsoft Store MSIX
+on:
+  push:
+    branches: [keyware-2.10]
+  pull_request:
+    paths: ["keyware2/**","keyware2_main.py","store2/**","tools2/**","requirements-keyware2*.txt",".github/workflows/msix2.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    name: Package ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x64, runner: windows-latest, python-architecture: x64, pe: "8664"}
+          - {arch: arm64, runner: windows-11-arm, python-architecture: arm64, pe: AA64}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", architecture: "${{ matrix.python-architecture }}", cache: pip, cache-dependency-path: "requirements-keyware2.txt\nrequirements-keyware2-dev.txt"}
+      - run: python -m pip install --upgrade pip && python -m pip install -r requirements-keyware2-dev.txt
+      - shell: pwsh
+        run: |
+          $got=(python -c "import platform; print(platform.machine())").Trim().ToLower(); if ('${{ matrix.arch }}' -eq 'arm64' -and $got -ne 'arm64'){throw $got}; if ('${{ matrix.arch }}' -eq 'x64' -and $got -notin @('amd64','x86_64')){throw $got}
+      - run: python tools2/make_keyware2_assets.py
+      - run: python -m pytest keyware2/tests -q
+      - run: python keyware2_main.py --self-test
+      - shell: pwsh
+        run: |
+          $env:KEYWARE_MSIX="1"; python -m PyInstaller --noconfirm --windowed --name Keyware --icon "keyware2\ui\assets\keyware.ico" --hidden-import pystray._win32 --add-data "keyware2\ui\assets;keyware2\ui\assets" keyware2_main.py; if($LASTEXITCODE){throw "PyInstaller failed"}; if(-not(Test-Path "dist\Keyware\Keyware.exe")){throw "exe missing"}
+      - run: python store2/pe_machine.py dist/Keyware/Keyware.exe ${{ matrix.pe }}
+      - shell: pwsh
+        run: $s=Start-Process "dist\Keyware\Keyware.exe" -ArgumentList '--self-test' -Wait -PassThru; if($s.ExitCode){throw $s.ExitCode}
+      - shell: pwsh
+        run: |
+          $id=Get-Content "store2/partner-identity.json" -Raw -Encoding utf8|ConvertFrom-Json; ./store2/build_msix.ps1 -Architecture "${{ matrix.arch }}" -SkipExeBuild -ExePath "dist\Keyware\Keyware.exe" -Version "2.10.0" -IdentityName $id.identity_name -Publisher $id.publisher -PublisherDisplayName $id.publisher_display_name -DisplayName $id.display_name
+      - uses: actions/upload-artifact@v4
+        with: {name: "keyware2-msix-${{ matrix.arch }}", path: "dist/msix/*.msix\ndist/msix/*.sha256", if-no-files-found: error}
+  bundle:
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - uses: actions/download-artifact@v4
+        with: {pattern: "keyware2-msix-*", path: dist/msix-parts}
+      - shell: pwsh
+        run: ./store2/bundle_msix.ps1 -InputDir dist/msix-parts -OutDir dist/msix-bundle
+      - uses: actions/upload-artifact@v4
+        with: {name: keyware2-msix-bundle, path: dist/msix-bundle/, if-no-files-found: error}
