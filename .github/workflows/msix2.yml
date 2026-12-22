@@ -44,6 +44,8 @@ jobs:
   bundle:
     needs: package
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -54,3 +56,8 @@ jobs:
         run: ./store2/bundle_msix.ps1 -InputDir dist/msix-parts -OutDir dist/msix-bundle
       - uses: actions/upload-artifact@v4
         with: {name: keyware2-msix-bundle, path: dist/msix-bundle/, if-no-files-found: error}
+      - if: github.event_name != 'pull_request'
+        shell: pwsh
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          $f=Get-ChildItem dist/msix-bundle -Filter *.msixupload | Select-Object -First 1; if(-not $f){throw 'msixupload missing'}; gh release view keyware2-2.10.0-store *> $null; if($LASTEXITCODE){gh release create keyware2-2.10.0-store $f.FullName --target keyware-2.10 --prerelease --title 'Keyware 2.10.0 Microsoft Store package' --notes 'Microsoft Store MSIX bundle (x64 + arm64) for Partner Center submission.'}else{gh release upload keyware2-2.10.0-store $f.FullName --clobber}; if($LASTEXITCODE){throw 'release failed'}
